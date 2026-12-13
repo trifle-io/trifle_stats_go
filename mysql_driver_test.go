@@ -256,10 +256,11 @@ func TestMySQLDriver_IntegrationModes(t *testing.T) {
 	modes := []JoinedIdentifier{JoinedFull, JoinedPartial, JoinedSeparated}
 	for _, mode := range modes {
 		t.Run(modeName(mode), func(t *testing.T) {
+			ctx := context.Background()
 			table := fmt.Sprintf("test_stats_go_mysql_%s_%d", modeName(mode), time.Now().UnixNano())
 			driver := NewMySQLDriver(db, table, mode)
 
-			if err := driver.Setup(context.Background()); err != nil {
+			if err := driver.Setup(ctx); err != nil {
 				t.Fatalf("setup failed: %v", err)
 			}
 			defer func() {
@@ -267,16 +268,25 @@ func TestMySQLDriver_IntegrationModes(t *testing.T) {
 			}()
 
 			at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
-			key := Key{Key: "events", Granularity: "1h", At: &at, TrackingKey: "manual"}
+			key := Key{Key: "events", Granularity: "1h", At: &at}
+			cfg := DefaultConfig()
+			cfg.Driver = driver
+			cfg.Granularities = []string{key.Granularity}
+			cfg.BufferDuration = 0
 
-			if err := driver.Set(context.Background(), []Key{key}, map[string]any{"count": 1, "meta": map[string]any{"duration": 2}}); err != nil {
-				t.Fatalf("set failed: %v", err)
+			if err := Assert(ctx, cfg, key.Key, at, map[string]any{"count": 1, "meta": map[string]any{"duration": 2}}); err != nil {
+				t.Fatalf("assert failed: %v", err)
 			}
-			if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 2}, 3); err != nil {
-				t.Fatalf("inc failed: %v", err)
+			for _, delta := range []int{1, 2, -1} {
+				if err := Track(ctx, cfg, key.Key, at, map[string]any{"count": delta}, Untracked()); err != nil {
+					t.Fatalf("track failed: %v", err)
+				}
+			}
+			if err := cfg.FlushBuffer(); err != nil {
+				t.Fatalf("flush failed: %v", err)
 			}
 
-			values, err := driver.Get(context.Background(), []Key{key})
+			values, err := driver.Get(ctx, []Key{key})
 			if err != nil {
 				t.Fatalf("get failed: %v", err)
 			}
@@ -289,13 +299,17 @@ func TestMySQLDriver_IntegrationModes(t *testing.T) {
 			}
 
 			systemKey := Key{Key: systemKeyName, Granularity: "1h", At: &at}
-			systemValues, err := driver.Get(context.Background(), []Key{systemKey})
+			systemValues, err := driver.Get(ctx, []Key{systemKey})
 			if err != nil {
 				t.Fatalf("get system failed: %v", err)
 			}
-			keysMap := systemValues[0]["keys"].(map[string]any)
-			if got := keysMap["manual"]; got != float64(4) {
-				t.Fatalf("expected system key manual=4, got %#v", got)
+			system := systemValues[0]
+			if got := system["count"]; got != float64(4) {
+				t.Fatalf("expected system count 4, got %#v", got)
+			}
+			keysMap, ok := system["keys"].(map[string]any)
+			if !ok || keysMap[key.Key] != float64(1) || keysMap[untrackedKeyName] != float64(3) {
+				t.Fatalf("expected one tracked and three untracked calls, got %#v", system["keys"])
 			}
 		})
 	}
