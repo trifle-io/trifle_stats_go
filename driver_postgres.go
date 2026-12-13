@@ -21,7 +21,6 @@ type PostgresDriver struct {
 	PingTableName    string
 	Separator        string
 	JoinedIdentifier JoinedIdentifier
-	SystemTracking   bool
 }
 
 // NewPostgresDriver creates a PostgreSQL driver.
@@ -35,7 +34,6 @@ func NewPostgresDriver(db *sql.DB, tableName string, joinedIdentifier JoinedIden
 		PingTableName:    tableName + "_ping",
 		Separator:        "::",
 		JoinedIdentifier: joinedIdentifier,
-		SystemTracking:   true,
 	}
 }
 
@@ -88,30 +86,14 @@ func (d *PostgresDriver) Description() string {
 	return fmt.Sprintf("PostgresDriver(%s)", mode)
 }
 
-// Inc increments numeric values in-place.
+// Inc increments the supplied keys.
 func (d *PostgresDriver) Inc(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.IncCount(ctx, keys, values, 1)
+	return d.writeUpdates(ctx, rawUpdates("inc", keys, values))
 }
 
-// IncCount increments values and records system tracking count.
-func (d *PostgresDriver) IncCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	return d.writeWithOperation(ctx, keys, values, "inc", count)
-}
-
-// Set sets provided values without deleting other keys.
+// Set sets the supplied fields.
 func (d *PostgresDriver) Set(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.SetCount(ctx, keys, values, 1)
-}
-
-// SetCount sets provided values and records system tracking count.
-func (d *PostgresDriver) SetCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	return d.writeWithOperation(ctx, keys, values, "set", count)
+	return d.writeUpdates(ctx, rawUpdates("set", keys, values))
 }
 
 // Get fetches values in key order using a single SELECT across all identifiers.
@@ -236,20 +218,15 @@ func (d *PostgresDriver) Scan(ctx context.Context, key Key) (time.Time, map[stri
 	return at.UTC(), Unpack(packed), true, nil
 }
 
-func (d *PostgresDriver) writeWithOperation(ctx context.Context, keys []Key, values map[string]any, op string, count int64) error {
+func (d *PostgresDriver) writeUpdates(ctx context.Context, rows []writeUpdate) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(keys) == 0 {
+	if len(rows) == 0 {
 		return nil
 	}
 	if d.DB == nil {
 		return fmt.Errorf("postgres driver requires DB")
-	}
-
-	packed := Pack(values)
-	if len(packed) == 0 {
-		return nil
 	}
 
 	tx, err := d.DB.BeginTx(ctx, nil)
@@ -260,12 +237,14 @@ func (d *PostgresDriver) writeWithOperation(ctx context.Context, keys []Key, val
 		_ = tx.Rollback()
 	}()
 
-	for _, key := range keys {
+	for _, row := range rows {
+		key := row.key
+		packed := Pack(row.values)
 		ident, err := d.identifierForKey(key)
 		if err != nil {
 			return err
 		}
-		query, args, err := d.buildUpsertQuery(ident, packed, op)
+		query, args, err := d.buildUpsertQuery(ident, packed, row.operation)
 		if err != nil {
 			return err
 		}
@@ -273,24 +252,6 @@ func (d *PostgresDriver) writeWithOperation(ctx context.Context, keys []Key, val
 			return err
 		}
 
-		if d.SystemTracking {
-			systemKey := Key{
-				Key:         systemKeyName,
-				Granularity: key.Granularity,
-				At:          key.At,
-			}
-			systemIdent, err := d.identifierForKey(systemKey)
-			if err != nil {
-				return err
-			}
-			systemQuery, systemArgs, err := d.buildUpsertQuery(systemIdent, systemDataFor(key.SystemTrackingKey(), count), "inc")
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, systemQuery, systemArgs...); err != nil {
-				return err
-			}
-		}
 	}
 
 	return tx.Commit()

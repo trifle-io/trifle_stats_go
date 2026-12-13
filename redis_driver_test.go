@@ -32,13 +32,13 @@ func TestRedisDriver_IncSetGetAndSystemTracking(t *testing.T) {
 	at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 	key := Key{Key: "events", Granularity: "1h", At: &at}
 
-	if err := driver.SetCount(context.Background(), []Key{key}, map[string]any{"count": 1, "meta": map[string]any{"duration": 2}}, 2); err != nil {
+	if err := writeTrackedForTest(driver, "set", []Key{key}, map[string]any{"count": 1, "meta": map[string]any{"duration": 2}}, 2); err != nil {
 		t.Fatalf("set failed: %v", err)
 	}
-	if err := driver.Inc(context.Background(), []Key{key}, map[string]any{"count": 3}); err != nil {
+	if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 3}, 1); err != nil {
 		t.Fatalf("inc failed: %v", err)
 	}
-	if err := driver.Set(context.Background(), []Key{key}, map[string]any{"status": "ok"}); err != nil {
+	if err := writeTrackedForTest(driver, "set", []Key{key}, map[string]any{"status": "ok"}, 1); err != nil {
 		t.Fatalf("set merge failed: %v", err)
 	}
 
@@ -86,7 +86,7 @@ func TestRedisDriver_TrackingKeyOverride(t *testing.T) {
 		At:          &at,
 	}
 
-	if err := driver.IncCount(context.Background(), []Key{key}, map[string]any{"count": 1}, 3); err != nil {
+	if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 1}, 3); err != nil {
 		t.Fatalf("inc count failed: %v", err)
 	}
 

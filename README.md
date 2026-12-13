@@ -140,14 +140,10 @@ _ = cfg.FlushBuffer()
 
 ## System tracking
 
-Every driver records internal usage stats under a `__system__key__` row
-(operation counts per tracked key), matching the Ruby/Elixir implementations.
-This doubles write volume — one extra write per tracked key. Disable it on the
-driver if you don't need it:
+Stats records internal usage counters under `__system__key__` for database writes, including writes with buffering disabled. Mongo sums these counters once per shared bucket in a buffered flush. To turn off tracking for a Stats configuration:
 
 ```go
-driver := triflestats.NewPostgresDriver(db, "trifle_stats", triflestats.JoinedSeparated)
-driver.SystemTracking = false
+cfg.DisableSystemTracking = true
 ```
 
 ## Documentation

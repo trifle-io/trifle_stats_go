@@ -57,10 +57,3 @@ type DirectWriter interface {
 type BufferBypassDriver interface {
 	BypassBuffer() bool
 }
-
-// CountDriver extends drivers with operation-count-aware writes, used by Buffer
-// to preserve system tracking counts when multiple operations are aggregated.
-type CountDriver interface {
-	IncCount(ctx context.Context, keys []Key, values map[string]any, count int64) error
-	SetCount(ctx context.Context, keys []Key, values map[string]any, count int64) error
-}

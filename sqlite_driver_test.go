@@ -127,7 +127,7 @@ func TestSQLiteDriver_SystemTracking(t *testing.T) {
 			at := time.Date(2025, 1, 15, 10, 0, 0, 0, time.UTC)
 			key := Key{Key: "event::logs", Granularity: "1h", At: &at}
 
-			if err := driver.IncCount(context.Background(), []Key{key}, map[string]any{"count": 1}, 3); err != nil {
+			if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 1}, 3); err != nil {
 				t.Fatalf("inc count failed: %v", err)
 			}
 

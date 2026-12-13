@@ -109,7 +109,6 @@ func TestMySQLDriver_SetIncGet_WithMockedDB(t *testing.T) {
 	defer db.Close()
 
 	driver := NewMySQLDriver(db, "test_stats", JoinedFull)
-	driver.SystemTracking = false
 
 	at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 	key := Key{Key: "events", Granularity: "1h", At: &at}
@@ -171,7 +170,6 @@ func TestMySQLDriver_IncCountPropagatesSystemTrackingCount(t *testing.T) {
 	defer db.Close()
 
 	driver := NewMySQLDriver(db, "test_stats", JoinedSeparated)
-	driver.SystemTracking = true
 
 	at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 	key := Key{
@@ -198,7 +196,7 @@ func TestMySQLDriver_IncCountPropagatesSystemTrackingCount(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
-	if err := driver.IncCount(context.Background(), []Key{key}, map[string]any{"count": 2}, 3); err != nil {
+	if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 2}, 3); err != nil {
 		t.Fatalf("inc count failed: %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -214,7 +212,6 @@ func TestMySQLDriver_GetReturnsEmptyMapWhenMissing(t *testing.T) {
 	defer db.Close()
 
 	driver := NewMySQLDriver(db, "test_stats", JoinedFull)
-	driver.SystemTracking = false
 
 	at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 	key := Key{Key: "events", Granularity: "1h", At: &at}
@@ -261,7 +258,6 @@ func TestMySQLDriver_IntegrationModes(t *testing.T) {
 		t.Run(modeName(mode), func(t *testing.T) {
 			table := fmt.Sprintf("test_stats_go_mysql_%s_%d", modeName(mode), time.Now().UnixNano())
 			driver := NewMySQLDriver(db, table, mode)
-			driver.SystemTracking = true
 
 			if err := driver.Setup(context.Background()); err != nil {
 				t.Fatalf("setup failed: %v", err)
@@ -276,7 +272,7 @@ func TestMySQLDriver_IntegrationModes(t *testing.T) {
 			if err := driver.Set(context.Background(), []Key{key}, map[string]any{"count": 1, "meta": map[string]any{"duration": 2}}); err != nil {
 				t.Fatalf("set failed: %v", err)
 			}
-			if err := driver.IncCount(context.Background(), []Key{key}, map[string]any{"count": 2}, 3); err != nil {
+			if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 2}, 3); err != nil {
 				t.Fatalf("inc failed: %v", err)
 			}
 

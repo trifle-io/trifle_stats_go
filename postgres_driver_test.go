@@ -150,7 +150,6 @@ func TestPostgresDriver_SetIncGet_WithMockedDB(t *testing.T) {
 	defer db.Close()
 
 	driver := NewPostgresDriver(db, "test_stats", JoinedFull)
-	driver.SystemTracking = false
 
 	at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 	key := Key{Key: "events", Granularity: "1h", At: &at}
@@ -216,7 +215,6 @@ func TestPostgresDriver_IncCountPropagatesSystemTrackingCount(t *testing.T) {
 	defer db.Close()
 
 	driver := NewPostgresDriver(db, "test_stats", JoinedSeparated)
-	driver.SystemTracking = true
 
 	at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 	key := Key{
@@ -245,7 +243,7 @@ func TestPostgresDriver_IncCountPropagatesSystemTrackingCount(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 
-	if err := driver.IncCount(context.Background(), []Key{key}, map[string]any{"count": 2}, 3); err != nil {
+	if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 2}, 3); err != nil {
 		t.Fatalf("inc count failed: %v", err)
 	}
 
@@ -279,7 +277,6 @@ func TestPostgresDriver_GetReturnsEmptyMapWhenMissing(t *testing.T) {
 	defer db.Close()
 
 	driver := NewPostgresDriver(db, "test_stats", JoinedFull)
-	driver.SystemTracking = false
 
 	at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 	key := Key{Key: "events", Granularity: "1h", At: &at}

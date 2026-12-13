@@ -58,9 +58,9 @@ func TestConfig_StorageRespectsBufferEnabled(t *testing.T) {
 	cfg.Driver = driver
 	cfg.BufferEnabled = false
 
-	storage := cfg.Storage()
-	if storage != driver {
-		t.Fatalf("expected raw driver when buffer disabled")
+	storage, ok := cfg.Storage().(immediateStorage)
+	if !ok || storage.driver != driver || !storage.systemTracking {
+		t.Fatalf("expected immediate Stats storage with system tracking")
 	}
 }
 

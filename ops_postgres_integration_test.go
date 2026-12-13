@@ -245,7 +245,7 @@ func TestPostgresDriver_ConcurrentIncrements(t *testing.T) {
 
 	table := fmt.Sprintf("test_stats_go_pg_conc_%d", time.Now().UnixNano())
 	driver := NewPostgresDriver(db, table, JoinedSeparated)
-	driver.SystemTracking = false
+
 	if err := driver.Setup(context.Background()); err != nil {
 		t.Fatalf("setup failed: %v", err)
 	}

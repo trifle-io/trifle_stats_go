@@ -36,12 +36,7 @@ func (d *ProcessDriver) Description() string {
 }
 
 // Inc increments numeric values in-place.
-func (d *ProcessDriver) Inc(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.IncCount(ctx, keys, values, 1)
-}
-
-// IncCount increments values; count is ignored (no system tracking).
-func (d *ProcessDriver) IncCount(_ context.Context, keys []Key, values map[string]any, _ int64) error {
+func (d *ProcessDriver) Inc(_ context.Context, keys []Key, values map[string]any) error {
 	packed := Pack(values)
 
 	d.mu.Lock()
@@ -61,12 +56,7 @@ func (d *ProcessDriver) IncCount(_ context.Context, keys []Key, values map[strin
 }
 
 // Set assigns values per-field without deleting unspecified fields.
-func (d *ProcessDriver) Set(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.SetCount(ctx, keys, values, 1)
-}
-
-// SetCount assigns values; count is ignored (no system tracking).
-func (d *ProcessDriver) SetCount(_ context.Context, keys []Key, values map[string]any, _ int64) error {
+func (d *ProcessDriver) Set(_ context.Context, keys []Key, values map[string]any) error {
 	packed := Pack(values)
 
 	d.mu.Lock()

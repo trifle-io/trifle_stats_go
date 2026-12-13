@@ -78,6 +78,26 @@ func (d *bufferTestDriver) SetCount(_ context.Context, keys []Key, values map[st
 	return nil
 }
 
+func (d *bufferTestDriver) writeUpdates(ctx context.Context, rows []writeUpdate) error {
+	for i := 0; i+1 < len(rows); i += 2 {
+		metric, counter := rows[i], rows[i+1]
+		count := counter.values["count"].(int64)
+		if metric.operation == "inc" {
+			if err := d.IncCount(ctx, []Key{metric.key}, metric.values, count); err != nil {
+				return err
+			}
+		} else if err := d.SetCount(ctx, []Key{metric.key}, metric.values, count); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeTrackedForTest(driver WriteStorage, operation string, keys []Key, values map[string]any, count int64) error {
+	storage := immediateStorage{driver: driver, systemTracking: true}
+	return storage.write(context.Background(), bufferedAction{operation, keys, values, count})
+}
+
 func (d *bufferTestDriver) Get(_ context.Context, keys []Key) ([]map[string]any, error) {
 	return []map[string]any{}, nil
 }

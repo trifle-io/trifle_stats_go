@@ -20,7 +20,6 @@ type MySQLDriver struct {
 	PingTableName    string
 	Separator        string
 	JoinedIdentifier JoinedIdentifier
-	SystemTracking   bool
 }
 
 // NewMySQLDriver creates a new MySQL driver.
@@ -34,7 +33,6 @@ func NewMySQLDriver(db *sql.DB, tableName string, joinedIdentifier JoinedIdentif
 		PingTableName:    tableName + "_ping",
 		Separator:        "::",
 		JoinedIdentifier: joinedIdentifier,
-		SystemTracking:   true,
 	}
 }
 
@@ -88,30 +86,14 @@ func (d *MySQLDriver) Description() string {
 	return fmt.Sprintf("MySQLDriver(%s)", mode)
 }
 
-// Inc increments numeric values in-place.
+// Inc increments the supplied keys.
 func (d *MySQLDriver) Inc(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.IncCount(ctx, keys, values, 1)
+	return d.writeUpdates(ctx, rawUpdates("inc", keys, values))
 }
 
-// IncCount increments values and records system tracking count.
-func (d *MySQLDriver) IncCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	return d.writeWithOperation(ctx, keys, values, "inc", count)
-}
-
-// Set sets provided values without deleting unspecified keys.
+// Set sets the supplied fields.
 func (d *MySQLDriver) Set(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.SetCount(ctx, keys, values, 1)
-}
-
-// SetCount sets values and records system tracking count.
-func (d *MySQLDriver) SetCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	return d.writeWithOperation(ctx, keys, values, "set", count)
+	return d.writeUpdates(ctx, rawUpdates("set", keys, values))
 }
 
 // Get fetches values for keys in order.
@@ -243,20 +225,15 @@ func (d *MySQLDriver) Scan(ctx context.Context, key Key) (time.Time, map[string]
 	return at, Unpack(packed), true, nil
 }
 
-func (d *MySQLDriver) writeWithOperation(ctx context.Context, keys []Key, values map[string]any, op string, count int64) error {
+func (d *MySQLDriver) writeUpdates(ctx context.Context, rows []writeUpdate) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(keys) == 0 {
+	if len(rows) == 0 {
 		return nil
 	}
 	if d.DB == nil {
 		return fmt.Errorf("mysql driver requires DB")
-	}
-
-	packed := Pack(values)
-	if len(packed) == 0 {
-		return nil
 	}
 
 	tx, err := d.DB.BeginTx(ctx, nil)
@@ -267,12 +244,14 @@ func (d *MySQLDriver) writeWithOperation(ctx context.Context, keys []Key, values
 		_ = tx.Rollback()
 	}()
 
-	for _, key := range keys {
+	for _, row := range rows {
+		key := row.key
+		packed := Pack(row.values)
 		ident, err := d.identifierForKey(key)
 		if err != nil {
 			return err
 		}
-		query, args, err := buildMySQLWriteQuery(d.TableName, ident, packed, op)
+		query, args, err := buildMySQLWriteQuery(d.TableName, ident, packed, row.operation)
 		if err != nil {
 			return err
 		}
@@ -280,29 +259,6 @@ func (d *MySQLDriver) writeWithOperation(ctx context.Context, keys []Key, values
 			return err
 		}
 
-		if d.SystemTracking {
-			systemKey := Key{
-				Key:         systemKeyName,
-				Granularity: key.Granularity,
-				At:          key.At,
-			}
-			systemIdent, err := d.identifierForKey(systemKey)
-			if err != nil {
-				return err
-			}
-			systemQuery, systemArgs, err := buildMySQLWriteQuery(
-				d.TableName,
-				systemIdent,
-				systemDataFor(key.SystemTrackingKey(), count),
-				"inc",
-			)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, systemQuery, systemArgs...); err != nil {
-				return err
-			}
-		}
 	}
 
 	return tx.Commit()

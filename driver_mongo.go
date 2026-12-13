@@ -17,8 +17,8 @@ type MongoDriver struct {
 	Separator        string
 	JoinedIdentifier JoinedIdentifier
 	ExpireAfter      time.Duration
-	SystemTracking   bool
-	BulkWrite        bool
+
+	BulkWrite bool
 }
 
 // NewMongoDriver creates a MongoDB driver.
@@ -27,8 +27,8 @@ func NewMongoDriver(collection *mongo.Collection, joinedIdentifier JoinedIdentif
 		Collection:       collection,
 		Separator:        "::",
 		JoinedIdentifier: joinedIdentifier,
-		SystemTracking:   true,
-		BulkWrite:        true,
+
+		BulkWrite: true,
 	}
 }
 
@@ -86,30 +86,14 @@ func (d *MongoDriver) Description() string {
 	return fmt.Sprintf("MongoDriver(%s)", mode)
 }
 
-// Inc increments numeric values in-place.
+// Inc increments the supplied keys.
 func (d *MongoDriver) Inc(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.IncCount(ctx, keys, values, 1)
+	return d.writeUpdates(ctx, rawUpdates("inc", keys, values))
 }
 
-// IncCount increments values and records system tracking count.
-func (d *MongoDriver) IncCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	return d.writeWithOperation(ctx, keys, values, "inc", count)
-}
-
-// Set writes values without deleting unspecified fields.
+// Set sets the supplied fields.
 func (d *MongoDriver) Set(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.SetCount(ctx, keys, values, 1)
-}
-
-// SetCount writes values and records system tracking count.
-func (d *MongoDriver) SetCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	return d.writeWithOperation(ctx, keys, values, "set", count)
+	return d.writeUpdates(ctx, rawUpdates("set", keys, values))
 }
 
 // Get fetches values for keys in order using a single Find with $or.
@@ -246,59 +230,38 @@ func (d *MongoDriver) Scan(ctx context.Context, key Key) (time.Time, map[string]
 	return at, DecodeTree(data), true, nil
 }
 
-func (d *MongoDriver) writeWithOperation(ctx context.Context, keys []Key, values map[string]any, op string, count int64) error {
+func (d *MongoDriver) writeUpdates(ctx context.Context, rows []writeUpdate) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(keys) == 0 {
+	if len(rows) == 0 {
 		return nil
 	}
 	if d.Collection == nil {
 		return fmt.Errorf("mongo driver requires Collection")
 	}
 
-	packed := Pack(values)
-	if len(packed) == 0 {
-		return nil
-	}
-
-	models := make([]mongo.WriteModel, 0, len(keys)*2)
-	for _, key := range keys {
+	models := make([]mongo.WriteModel, 0, len(rows))
+	for _, row := range rows {
+		key := row.key
+		packed := Pack(row.values)
 		filter, err := d.identifierFilter(key)
 		if err != nil {
 			return err
 		}
-		update, err := d.buildUpdateDocument(op, packed, key.At)
+		update, err := d.buildUpdateDocument(row.operation, packed, key.At)
 		if err != nil {
 			return err
 		}
 		models = append(models, mongo.NewUpdateOneModel().SetFilter(filter).SetUpdate(update).SetUpsert(true))
 
-		if d.SystemTracking {
-			systemKey := Key{
-				Key:         systemKeyName,
-				Granularity: key.Granularity,
-				At:          key.At,
-				TrackingKey: key.TrackingKey,
-			}
-			systemFilter, err := d.identifierFilter(systemKey)
-			if err != nil {
-				return err
-			}
-			systemPacked := systemDataFor(key.SystemTrackingKey(), count)
-			systemUpdate, err := d.buildUpdateDocument("inc", systemPacked, key.At)
-			if err != nil {
-				return err
-			}
-			models = append(models, mongo.NewUpdateOneModel().SetFilter(systemFilter).SetUpdate(systemUpdate).SetUpsert(true))
-		}
 	}
 
 	if len(models) == 0 {
 		return nil
 	}
 	if d.BulkWrite {
-		_, err := d.Collection.BulkWrite(ctx, models)
+		_, err := d.Collection.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(true))
 		return err
 	}
 	for _, model := range models {

@@ -10,16 +10,18 @@ var DefaultGranularities = []string{"1m", "1h", "1d", "1w", "1mo", "1q", "1y"}
 
 // Config holds global configuration for Trifle Stats.
 type Config struct {
-	Driver            Driver
-	TimeZone          string
-	BeginningOfWeek   time.Weekday
-	Granularities     []string
-	BufferEnabled     bool
-	BufferDuration    time.Duration
-	BufferSize        int
-	BufferAggregate   bool
-	BufferAsync       bool
-	TimezoneLoadError error
+	Driver          Driver
+	TimeZone        string
+	BeginningOfWeek time.Weekday
+	Granularities   []string
+	// DisableSystemTracking controls automatic system counters for Stats writes.
+	DisableSystemTracking bool
+	BufferEnabled         bool
+	BufferDuration        time.Duration
+	BufferSize            int
+	BufferAggregate       bool
+	BufferAsync           bool
+	TimezoneLoadError     error
 
 	bufferMu sync.Mutex
 	storage  WriteStorage
@@ -83,7 +85,7 @@ func (c *Config) EffectiveGranularities() []string {
 	return out
 }
 
-// Storage returns the configured write storage backend (buffer or raw driver).
+// Storage returns the buffered or immediate Stats write path.
 func (c *Config) Storage() WriteStorage {
 	if c == nil {
 		return nil
@@ -92,29 +94,33 @@ func (c *Config) Storage() WriteStorage {
 	c.bufferMu.Lock()
 	defer c.bufferMu.Unlock()
 
-	if !c.BufferEnabled {
-		c.shutdownBufferLocked()
-		return c.Driver
-	}
 	if c.Driver == nil {
 		c.shutdownBufferLocked()
 		return nil
+	}
+	if !c.BufferEnabled {
+		c.shutdownBufferLocked()
+		if _, ok := c.Driver.(updateWriter); ok {
+			return immediateStorage{driver: c.Driver, systemTracking: !c.DisableSystemTracking}
+		}
+		return c.Driver
 	}
 	if driver, ok := c.Driver.(BufferBypassDriver); ok && driver.BypassBuffer() {
 		c.shutdownBufferLocked()
 		return c.Driver
 	}
 
-	if c.buffer != nil && c.buffer.matches(c.Driver, c.BufferDuration, c.BufferSize, c.BufferAggregate, c.BufferAsync) {
+	if c.buffer != nil && c.buffer.matches(c.Driver, c.BufferDuration, c.BufferSize, c.BufferAggregate, c.BufferAsync, c.DisableSystemTracking) {
 		return c.storage
 	}
 
 	c.shutdownBufferLocked()
 	c.buffer = NewBuffer(c.Driver, BufferOptions{
-		Duration:  c.BufferDuration,
-		Size:      c.BufferSize,
-		Aggregate: c.BufferAggregate,
-		Async:     c.BufferAsync,
+		DisableSystemTracking: c.DisableSystemTracking,
+		Duration:              c.BufferDuration,
+		Size:                  c.BufferSize,
+		Aggregate:             c.BufferAggregate,
+		Async:                 c.BufferAsync,
 	})
 	c.storage = c.buffer
 	return c.storage

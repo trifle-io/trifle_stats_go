@@ -134,7 +134,6 @@ func TestMongoDriver_IncCountBulkWriteAndTracking(t *testing.T) {
 	mt.Run("bulk write", func(mt *mtest.T) {
 		driver := NewMongoDriver(mt.Coll, JoinedFull)
 		driver.BulkWrite = true
-		driver.SystemTracking = true
 
 		mt.AddMockResponses(mtest.CreateSuccessResponse())
 
@@ -145,7 +144,7 @@ func TestMongoDriver_IncCountBulkWriteAndTracking(t *testing.T) {
 			Granularity: "1h",
 			At:          &at,
 		}
-		if err := driver.IncCount(context.Background(), []Key{key}, map[string]any{"count": 2}, 3); err != nil {
+		if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 2}, 3); err != nil {
 			mt.Fatalf("inc count failed: %v", err)
 		}
 
@@ -168,7 +167,6 @@ func TestMongoDriver_IncCountSequentialUpdatesWhenBulkWriteDisabled(t *testing.T
 	mt.Run("sequential update", func(mt *mtest.T) {
 		driver := NewMongoDriver(mt.Coll, JoinedFull)
 		driver.BulkWrite = false
-		driver.SystemTracking = true
 
 		mt.AddMockResponses(
 			mtest.CreateSuccessResponse(),
@@ -177,7 +175,7 @@ func TestMongoDriver_IncCountSequentialUpdatesWhenBulkWriteDisabled(t *testing.T
 
 		at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 		key := Key{Key: "events", Granularity: "1h", At: &at}
-		if err := driver.Inc(context.Background(), []Key{key}, map[string]any{"count": 1}); err != nil {
+		if err := writeTrackedForTest(driver, "inc", []Key{key}, map[string]any{"count": 1}, 1); err != nil {
 			mt.Fatalf("inc failed: %v", err)
 		}
 
@@ -198,13 +196,12 @@ func TestMongoDriver_SetCountUsesSetOperation(t *testing.T) {
 	mt.Run("set count", func(mt *mtest.T) {
 		driver := NewMongoDriver(mt.Coll, JoinedFull)
 		driver.BulkWrite = true
-		driver.SystemTracking = true
 
 		mt.AddMockResponses(mtest.CreateSuccessResponse())
 
 		at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 		key := Key{Key: "events", Granularity: "1h", At: &at}
-		if err := driver.SetCount(context.Background(), []Key{key}, map[string]any{"status": "ok"}, 2); err != nil {
+		if err := writeTrackedForTest(driver, "set", []Key{key}, map[string]any{"status": "ok"}, 2); err != nil {
 			mt.Fatalf("set count failed: %v", err)
 		}
 
@@ -223,7 +220,6 @@ func TestMongoDriver_GetReturnsValuesInOrder(t *testing.T) {
 	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
 	mt.Run("get order", func(mt *mtest.T) {
 		driver := NewMongoDriver(mt.Coll, JoinedFull)
-		driver.SystemTracking = false
 
 		at := time.Date(2025, 2, 1, 11, 0, 0, 0, time.UTC)
 		key1 := Key{Key: "events", Granularity: "1h", At: &at}

@@ -12,10 +12,9 @@ import (
 
 // RedisDriver implements the Driver interface using Redis hashes.
 type RedisDriver struct {
-	Client         redis.UniversalClient
-	Prefix         string
-	Separator      string
-	SystemTracking bool
+	Client    redis.UniversalClient
+	Prefix    string
+	Separator string
 }
 
 // NewRedisDriver creates a Redis driver.
@@ -24,10 +23,9 @@ func NewRedisDriver(client redis.UniversalClient, prefix string) *RedisDriver {
 		prefix = "trfl"
 	}
 	return &RedisDriver{
-		Client:         client,
-		Prefix:         prefix,
-		Separator:      "::",
-		SystemTracking: true,
+		Client:    client,
+		Prefix:    prefix,
+		Separator: "::",
 	}
 }
 
@@ -35,83 +33,14 @@ func (d *RedisDriver) Description() string {
 	return "RedisDriver(J)"
 }
 
-// Inc increments numeric values in-place.
+// Inc increments the supplied keys.
 func (d *RedisDriver) Inc(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.IncCount(ctx, keys, values, 1)
+	return d.writeUpdates(ctx, rawUpdates("inc", keys, values))
 }
 
-// IncCount increments values and records system tracking count.
-func (d *RedisDriver) IncCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	if d.Client == nil {
-		return fmt.Errorf("redis driver requires Client")
-	}
-
-	packed := Pack(values)
-	if len(packed) == 0 {
-		return nil
-	}
-
-	_, err := d.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		for _, key := range keys {
-			mainKey := d.joinedKey(key)
-			if err := incrementPackedPipelined(ctx, pipe, mainKey, packed); err != nil {
-				return err
-			}
-			if err := d.trackSystemData(ctx, pipe, key, count); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	return err
-}
-
-// Set writes values without deleting unspecified fields.
+// Set sets the supplied fields.
 func (d *RedisDriver) Set(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.SetCount(ctx, keys, values, 1)
-}
-
-// SetCount writes values and records system tracking count.
-func (d *RedisDriver) SetCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	if d.Client == nil {
-		return fmt.Errorf("redis driver requires Client")
-	}
-
-	packed := Pack(values)
-	if len(packed) == 0 {
-		return nil
-	}
-
-	fields := toRedisFieldValues(packed)
-	_, err := d.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
-		for _, key := range keys {
-			mainKey := d.joinedKey(key)
-			pipe.HSet(ctx, mainKey, fields...)
-			if err := d.trackSystemData(ctx, pipe, key, count); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	return err
+	return d.writeUpdates(ctx, rawUpdates("set", keys, values))
 }
 
 // Get fetches values for keys in order using a single pipelined round trip.
@@ -162,16 +91,32 @@ func (d *RedisDriver) Scan(ctx context.Context, key Key) (time.Time, map[string]
 	return time.Time{}, nil, false, nil
 }
 
-func (d *RedisDriver) trackSystemData(ctx context.Context, pipe redis.Pipeliner, key Key, count int64) error {
-	if !d.SystemTracking {
+func (d *RedisDriver) writeUpdates(ctx context.Context, rows []writeUpdate) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(rows) == 0 {
 		return nil
 	}
-	systemKey := Key{
-		Key:         systemKeyName,
-		Granularity: key.Granularity,
-		At:          key.At,
+	if d.Client == nil {
+		return fmt.Errorf("redis driver requires Client")
 	}
-	return incrementPackedPipelined(ctx, pipe, d.joinedKey(systemKey), systemDataFor(key.SystemTrackingKey(), count))
+
+	_, err := d.Client.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+		for _, row := range rows {
+			key := d.joinedKey(row.key)
+			packed := Pack(row.values)
+			if row.operation == "inc" {
+				if err := incrementPackedPipelined(ctx, pipe, key, packed); err != nil {
+					return err
+				}
+			} else {
+				pipe.HSet(ctx, key, toRedisFieldValues(packed)...)
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 func (d *RedisDriver) joinedKey(key Key) string {

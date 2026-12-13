@@ -20,7 +20,6 @@ type SQLiteDriver struct {
 	PingTableName    string
 	Separator        string
 	JoinedIdentifier JoinedIdentifier
-	SystemTracking   bool
 }
 
 // NewSQLiteDriver creates a new SQLite driver.
@@ -34,7 +33,6 @@ func NewSQLiteDriver(db *sql.DB, tableName string, joinedIdentifier JoinedIdenti
 		PingTableName:    tableName + "_ping",
 		Separator:        "::",
 		JoinedIdentifier: joinedIdentifier,
-		SystemTracking:   true,
 	}
 }
 
@@ -89,30 +87,14 @@ func (d *SQLiteDriver) Description() string {
 	return fmt.Sprintf("SQLiteDriver(%s)", mode)
 }
 
-// Inc increments numeric values in-place.
+// Inc increments the supplied keys.
 func (d *SQLiteDriver) Inc(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.IncCount(ctx, keys, values, 1)
+	return d.writeUpdates(ctx, rawUpdates("inc", keys, values))
 }
 
-// IncCount increments values and records system tracking count.
-func (d *SQLiteDriver) IncCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	return d.writeWithOperation(ctx, keys, values, "inc", count)
-}
-
-// Set sets provided values (without deleting other keys).
+// Set sets the supplied fields.
 func (d *SQLiteDriver) Set(ctx context.Context, keys []Key, values map[string]any) error {
-	return d.SetCount(ctx, keys, values, 1)
-}
-
-// SetCount sets values and records system tracking count.
-func (d *SQLiteDriver) SetCount(ctx context.Context, keys []Key, values map[string]any, count int64) error {
-	if count <= 0 {
-		count = 1
-	}
-	return d.writeWithOperation(ctx, keys, values, "set", count)
+	return d.writeUpdates(ctx, rawUpdates("set", keys, values))
 }
 
 // Get fetches values for keys in order.
@@ -282,20 +264,15 @@ func (d *SQLiteDriver) identifierForKey(k Key) (identifier, error) {
 	}
 }
 
-func (d *SQLiteDriver) writeWithOperation(ctx context.Context, keys []Key, values map[string]any, op string, count int64) error {
+func (d *SQLiteDriver) writeUpdates(ctx context.Context, rows []writeUpdate) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if len(keys) == 0 {
+	if len(rows) == 0 {
 		return nil
 	}
 	if d.DB == nil {
 		return fmt.Errorf("sqlite driver requires DB")
-	}
-
-	packed := Pack(values)
-	if len(packed) == 0 {
-		return nil
 	}
 
 	tx, err := d.DB.BeginTx(ctx, nil)
@@ -306,28 +283,15 @@ func (d *SQLiteDriver) writeWithOperation(ctx context.Context, keys []Key, value
 		_ = tx.Rollback()
 	}()
 
-	for _, k := range keys {
+	for _, row := range rows {
+		k := row.key
+		packed := Pack(row.values)
 		ident, err := d.identifierForKey(k)
 		if err != nil {
 			return err
 		}
-		if err := d.batchWrite(ctx, tx, ident, packed, op); err != nil {
+		if err := d.batchWrite(ctx, tx, ident, packed, row.operation); err != nil {
 			return err
-		}
-		if d.SystemTracking {
-			systemKey := Key{
-				Key:         systemKeyName,
-				Granularity: k.Granularity,
-				At:          k.At,
-			}
-			systemIdent, err := d.identifierForKey(systemKey)
-			if err != nil {
-				return err
-			}
-			systemData := systemDataFor(k.SystemTrackingKey(), count)
-			if err := d.batchWrite(ctx, tx, systemIdent, systemData, "inc"); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -362,17 +326,6 @@ func (d *SQLiteDriver) batchWrite(ctx context.Context, tx *sql.Tx, ident identif
 		}
 	}
 	return nil
-}
-
-const systemKeyName = "__system__key__"
-
-func systemDataFor(key string, count int64) map[string]any {
-	return Pack(map[string]any{
-		"count": count,
-		"keys": map[string]any{
-			EscapePathSegment(key): count,
-		},
-	})
 }
 
 func buildWriteQuery(table string, ident identifier, batch map[string]any, op string) (string, []any, error) {

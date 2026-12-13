@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"reflect"
 	"strconv"
 	"strings"
@@ -17,10 +18,11 @@ const (
 
 // BufferOptions configures buffered write behavior.
 type BufferOptions struct {
-	Duration  time.Duration
-	Size      int
-	Aggregate bool
-	Async     bool
+	DisableSystemTracking bool
+	Duration              time.Duration
+	Size                  int
+	Aggregate             bool
+	Async                 bool
 }
 
 type bufferedAction struct {
@@ -32,16 +34,18 @@ type bufferedAction struct {
 
 // Buffer batches write operations and flushes them by size and/or time.
 type Buffer struct {
-	driver      WriteStorage
-	countDriver CountDriver
+	driver         WriteStorage
+	systemTracking bool
+	batchAggregate bool
 
 	duration  time.Duration
 	size      int
 	aggregate bool
 	async     bool
 
+	flushMu        sync.Mutex
 	mu             sync.Mutex
-	actionsBySig   map[string]*bufferedAction
+	actionsBySig   map[string]int
 	actionsLinear  []bufferedAction
 	operationCount int
 	closed         bool
@@ -54,16 +58,16 @@ type Buffer struct {
 func NewBuffer(driver WriteStorage, opts BufferOptions) *Buffer {
 	duration := normalizeBufferDuration(opts.Duration)
 	size := normalizeBufferSize(opts.Size)
-	countDriver, countAware := driver.(CountDriver)
-	aggregate := opts.Aggregate && countAware
+	aggregate := opts.Aggregate && supportsBufferAggregation(driver) && !batchFlush(driver)
 
 	b := &Buffer{
-		driver:      driver,
-		countDriver: countDriver,
-		duration:    duration,
-		size:        size,
-		aggregate:   aggregate,
-		async:       opts.Async,
+		driver:         driver,
+		systemTracking: !opts.DisableSystemTracking,
+		batchAggregate: opts.Aggregate,
+		duration:       duration,
+		size:           size,
+		aggregate:      aggregate,
+		async:          opts.Async,
 	}
 	b.resetQueueLocked()
 	if b.async && b.duration > 0 {
@@ -87,9 +91,15 @@ func (b *Buffer) Set(_ context.Context, keys []Key, values map[string]any) error
 // Flush drains queued operations and writes them to the driver. Every drained
 // action is attempted; failures are collected and returned joined.
 func (b *Buffer) Flush() error {
+	b.flushMu.Lock()
+	defer b.flushMu.Unlock()
+
 	actions := b.drainActions()
 	if len(actions) == 0 {
 		return nil
+	}
+	if batchFlush(b.driver) {
+		return b.driver.(updateWriter).writeUpdates(context.Background(), prepareBatch(actions, b.systemTracking, b.batchAggregate))
 	}
 	var errs []error
 	for _, action := range actions {
@@ -152,7 +162,8 @@ func (b *Buffer) enqueue(operation string, keys []Key, values map[string]any) er
 func (b *Buffer) storeActionLocked(operation string, keys []Key, values map[string]any) {
 	if b.aggregate {
 		sig := signatureFor(operation, keys)
-		if existing, ok := b.actionsBySig[sig]; ok {
+		if index, ok := b.actionsBySig[sig]; ok {
+			existing := &b.actionsLinear[index]
 			switch operation {
 			case "inc":
 				existing.values = mergeIncrement(existing.values, values)
@@ -164,12 +175,13 @@ func (b *Buffer) storeActionLocked(operation string, keys []Key, values map[stri
 			return
 		}
 
-		b.actionsBySig[sig] = &bufferedAction{
+		b.actionsBySig[sig] = len(b.actionsLinear)
+		b.actionsLinear = append(b.actionsLinear, bufferedAction{
 			operation: operation,
 			keys:      cloneKeys(keys),
 			values:    cloneMap(values),
 			count:     1,
-		}
+		})
 		b.operationCount++
 		return
 	}
@@ -190,58 +202,20 @@ func (b *Buffer) drainActions() []bufferedAction {
 		return nil
 	}
 
-	var actions []bufferedAction
-	if b.aggregate {
-		actions = make([]bufferedAction, 0, len(b.actionsBySig))
-		for _, action := range b.actionsBySig {
-			actions = append(actions, *action)
-		}
-	} else {
-		actions = append([]bufferedAction(nil), b.actionsLinear...)
-	}
+	actions := b.actionsLinear
 	b.resetQueueLocked()
 	return actions
 }
 
 func (b *Buffer) resetQueueLocked() {
-	b.actionsBySig = map[string]*bufferedAction{}
+	b.actionsBySig = map[string]int{}
 	b.actionsLinear = []bufferedAction{}
 	b.operationCount = 0
 }
 
 func (b *Buffer) dispatchAction(action bufferedAction) error {
-	if action.count <= 0 {
-		action.count = 1
-	}
-
-	ctx := context.Background()
-	if b.countDriver != nil {
-		switch action.operation {
-		case "inc":
-			return b.countDriver.IncCount(ctx, action.keys, action.values, action.count)
-		case "set":
-			return b.countDriver.SetCount(ctx, action.keys, action.values, action.count)
-		default:
-			return fmt.Errorf("invalid operation: %s", action.operation)
-		}
-	}
-
-	repetitions := int(action.count)
-	for i := 0; i < repetitions; i++ {
-		switch action.operation {
-		case "inc":
-			if err := b.driver.Inc(ctx, action.keys, action.values); err != nil {
-				return err
-			}
-		case "set":
-			if err := b.driver.Set(ctx, action.keys, action.values); err != nil {
-				return err
-			}
-		default:
-			return fmt.Errorf("invalid operation: %s", action.operation)
-		}
-	}
-	return nil
+	storage := immediateStorage{driver: b.driver, systemTracking: b.systemTracking}
+	return storage.write(context.Background(), action)
 }
 
 func (b *Buffer) startWorker() {
@@ -257,7 +231,9 @@ func (b *Buffer) startWorker() {
 		for {
 			select {
 			case <-ticker.C:
-				_ = b.Flush()
+				if err := b.Flush(); err != nil {
+					log.Printf("Trifle Stats flush failed: %v", err)
+				}
 			case <-stop:
 				return
 			}
@@ -265,14 +241,14 @@ func (b *Buffer) startWorker() {
 	}(stopCh)
 }
 
-func (b *Buffer) matches(driver WriteStorage, duration time.Duration, size int, aggregate, async bool) bool {
+func (b *Buffer) matches(driver WriteStorage, duration time.Duration, size int, aggregate, async, disableSystemTracking bool) bool {
 	if b == nil {
 		return false
 	}
 
 	normalizedDuration := normalizeBufferDuration(duration)
 	normalizedSize := normalizeBufferSize(size)
-	normalizedAggregate := aggregate && supportsCountDriver(driver)
+	normalizedAggregate := aggregate && supportsBufferAggregation(driver) && !batchFlush(driver)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -280,7 +256,7 @@ func (b *Buffer) matches(driver WriteStorage, duration time.Duration, size int, 
 		b.duration == normalizedDuration &&
 		b.size == normalizedSize &&
 		b.aggregate == normalizedAggregate &&
-		b.async == async
+		b.async == async && b.systemTracking == !disableSystemTracking && b.batchAggregate == aggregate
 }
 
 func normalizeBufferDuration(value time.Duration) time.Duration {
@@ -297,9 +273,12 @@ func normalizeBufferSize(value int) int {
 	return value
 }
 
-func supportsCountDriver(driver WriteStorage) bool {
-	_, ok := driver.(CountDriver)
-	return ok
+func supportsBufferAggregation(driver WriteStorage) bool {
+	if _, ok := driver.(updateWriter); ok {
+		return true
+	}
+	_, process := driver.(*ProcessDriver)
+	return process
 }
 
 func sameDriver(a, b WriteStorage) bool {
