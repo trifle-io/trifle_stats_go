@@ -1,9 +1,6 @@
 package triflestats
 
-import (
-	"context"
-	"strings"
-)
+import "context"
 
 const systemKeyName = "__system__key__"
 
@@ -44,19 +41,20 @@ func (s immediateStorage) write(ctx context.Context, action bufferedAction) erro
 		return s.driver.Set(ctx, action.keys, action.values)
 	}
 
+	if len(Pack(action.values)) == 0 {
+		return nil
+	}
 	if batchFlush(s.driver) {
 		return driver.writeUpdates(ctx, prepareBatch([]bufferedAction{action}, s.systemTracking, false))
 	}
 
 	var updates []writeUpdate
-	if len(Pack(action.values)) != 0 {
-		for _, key := range action.keys {
-			updates = append(updates, writeUpdate{action.operation, key, action.values})
-			if s.systemTracking {
-				counter := counterUpdate(key)
-				addSystemCount(counter.values, key.SystemTrackingKey(), action.count)
-				updates = append(updates, counter)
-			}
+	for _, key := range action.keys {
+		updates = append(updates, writeUpdate{action.operation, key, action.values})
+		if s.systemTracking {
+			counter := counterUpdate(key)
+			addSystemCount(counter.values, key.SystemTrackingKey(), action.count)
+			updates = append(updates, counter)
 		}
 	}
 	return driver.writeUpdates(ctx, updates)
@@ -93,22 +91,18 @@ func prepareBatch(actions []bufferedAction, tracking, aggregate bool) []writeUpd
 	buckets := make(map[writeDestination]int)
 
 	for _, action := range actions {
-		packed := Pack(action.values)
-		if len(packed) == 0 {
+		// Buffer already normalized flat and escaped fields into a nested tree.
+		values := action.values
+		if len(values) == 0 {
 			continue
 		}
-		values := action.values
-		if aggregate && action.operation == "inc" {
-			values = PackTree(Unpack(packed))
-		}
+		mergeable := aggregate && action.operation == "inc" && numericTree(values)
 		for _, key := range action.keys {
 			dest := destination(key)
-			index, exists := pending[dest]
-			if aggregate && action.operation == "inc" {
+			if mergeable {
+				index, exists := pending[dest]
 				if exists && compatibleIncrements(metrics[index].values, values) {
-					for path, delta := range values {
-						metrics[index].values[path] = toFloatDefault(metrics[index].values[path], 0) + toFloatDefault(delta, 0)
-					}
+					addIncrements(metrics[index].values, values)
 				} else {
 					pending[dest] = len(metrics)
 					metrics = append(metrics, writeUpdate{"inc", key, cloneMap(values)})
@@ -135,21 +129,47 @@ func prepareBatch(actions []bufferedAction, tracking, aggregate bool) []writeUpd
 	return append(metrics, counters...)
 }
 
-func compatibleIncrements(left, right map[string]any) bool {
-	// Packed paths have escaped segments, so a dot is always a path separator.
-	leftPacked := Pack(left)
-	rightPacked := Pack(right)
-	for l, leftValue := range leftPacked {
-		if _, ok := toFloat(leftValue); !ok {
-			return false
-		}
-		for r, rightValue := range rightPacked {
-			if _, ok := toFloat(rightValue); !ok || strings.HasPrefix(l, r+".") || strings.HasPrefix(r, l+".") {
+func numericTree(values map[string]any) bool {
+	for _, value := range values {
+		if nested, ok := value.(map[string]any); ok {
+			if !numericTree(nested) {
 				return false
 			}
+		} else if _, ok := toFloat(value); !ok {
+			return false
 		}
 	}
 	return true
+}
+
+// Check every overlapping branch before mutating any part of the pending update.
+func compatibleIncrements(current, incoming map[string]any) bool {
+	for key, value := range incoming {
+		existing, found := current[key]
+		if !found {
+			continue
+		}
+		left, leftMap := existing.(map[string]any)
+		right, rightMap := value.(map[string]any)
+		if leftMap != rightMap || (leftMap && !compatibleIncrements(left, right)) {
+			return false
+		}
+	}
+	return true
+}
+
+func addIncrements(current, incoming map[string]any) {
+	for key, value := range incoming {
+		existing, found := current[key]
+		if !found {
+			// A new branch must not be shared with another destination.
+			current[key] = cloneValue(value)
+		} else if nested, ok := value.(map[string]any); ok {
+			addIncrements(existing.(map[string]any), nested)
+		} else {
+			current[key] = toFloatDefault(existing, 0) + toFloatDefault(value, 0)
+		}
+	}
 }
 
 func counterUpdate(key Key) writeUpdate {

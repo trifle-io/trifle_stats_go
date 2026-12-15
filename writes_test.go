@@ -3,6 +3,7 @@ package triflestats
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -43,6 +44,98 @@ func TestStatsMongoFlushWritesOneOrderedBulk(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestStatsMongoNestedIncrements(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	mt.Run("overlapping minute and hour buckets own independent trees", func(mt *mtest.T) {
+		cfg := DefaultConfig()
+		cfg.Driver = NewMongoDriver(mt.Coll, JoinedFull)
+		cfg.Granularities = []string{"1m", "1h"}
+		cfg.BufferDuration = 0
+		ctx := context.Background()
+		for _, err := range []error{
+			Track(ctx, cfg, "orders", at, map[string]any{"payments.success": 1, "payments\\.success": 10}),
+			Track(ctx, cfg, "orders", at, map[string]any{
+				"payments": map[string]any{"success": 2, "failed": 4}, "payments\\.success": 20, "shipping.ok": 8,
+			}),
+			Track(ctx, cfg, "orders", at.Add(time.Minute), map[string]any{
+				"payments.success": 3, "shipping": map[string]any{"ok": 2},
+			}),
+		} {
+			if err != nil {
+				mt.Fatal(err)
+			}
+		}
+		assertMongoIncrements(mt, cfg, []map[string]float64{
+			{"data.payments.success": 3, "data.payments.failed": 4, "data.payments%2Esuccess": 30, "data.shipping.ok": 8},
+			{"data.payments.success": 6, "data.payments.failed": 4, "data.payments%2Esuccess": 30, "data.shipping.ok": 10},
+			{"data.payments.success": 3, "data.shipping.ok": 2},
+			{"data.count": 2, "data.keys.orders": 2},
+			{"data.count": 3, "data.keys.orders": 3},
+			{"data.count": 1, "data.keys.orders": 1},
+		})
+	})
+
+	mt.Run("a nested scalar conflict keeps the whole increment separate in either direction", func(mt *mtest.T) {
+		cfg := DefaultConfig()
+		cfg.Driver = NewMongoDriver(mt.Coll, JoinedFull)
+		cfg.Granularities = []string{"1h"}
+		cfg.BufferDuration = 0
+		for i, status := range []any{1, map[string]any{"ok": 2}, map[string]any{"ok": 4}, 8} {
+			values := map[string]any{"totals.n": 1 << i, "payments": map[string]any{"status": status}}
+			if err := Track(context.Background(), cfg, "orders", at, values); err != nil {
+				mt.Fatal(err)
+			}
+		}
+		assertMongoIncrements(mt, cfg, []map[string]float64{
+			{"data.totals.n": 1, "data.payments.status": 1},
+			{"data.totals.n": 6, "data.payments.status.ok": 6},
+			{"data.totals.n": 8, "data.payments.status": 8},
+			{"data.count": 4, "data.keys.orders": 4},
+		})
+	})
+}
+
+func assertMongoIncrements(mt *mtest.T, cfg *Config, want []map[string]float64) {
+	mt.Helper()
+	mt.AddMockResponses(mtest.CreateSuccessResponse())
+	if err := cfg.FlushBuffer(); err != nil {
+		mt.Fatal(err)
+	}
+	updates, err := mt.GetStartedEvent().Command.Lookup("updates").Array().Values()
+	if err != nil || len(updates) != len(want) {
+		mt.Fatalf("expected %d updates, got %d (%v)", len(want), len(updates), err)
+	}
+	for i, update := range updates {
+		var fields map[string]float64
+		if err := bson.Unmarshal(update.Document().Lookup("u", "$inc").Document(), &fields); err != nil {
+			mt.Fatal(err)
+		}
+		if !reflect.DeepEqual(fields, want[i]) {
+			mt.Fatalf("increment %d: got %v, expected %v", i, fields, want[i])
+		}
+	}
+}
+
+func TestNonNumericLeafPreventsMergingAcrossIncrement(t *testing.T) {
+	keys := []Key{{Key: "orders", Granularity: "1h"}}
+	values := []map[string]any{{"n": 1}, {"other": map[string]any{"status": "invalid"}}, {"n": 2}}
+	var actions []bufferedAction
+	for _, fields := range values {
+		actions = append(actions, bufferedAction{operation: "inc", keys: keys, values: fields, count: 1})
+	}
+	// Inspect before driver validation rejects the non-numeric increment.
+	rows := prepareBatch(actions, false, true)
+	if len(rows) != len(values) {
+		t.Fatalf("expected three separate increments, got %v", rows)
+	}
+	for i, row := range rows {
+		if !reflect.DeepEqual(row.values, values[i]) {
+			t.Fatalf("unexpected increment %d: %v", i, row.values)
+		}
+	}
 }
 
 func TestStatsMongoCoalescesCompatibleIncrementsAroundSets(t *testing.T) {
